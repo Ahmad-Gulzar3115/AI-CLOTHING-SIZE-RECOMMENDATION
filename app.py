@@ -9,15 +9,18 @@ Architecture (one rule that never changes):
     Python recommendation engine = the DECISION MAKER (picks the size)
     Groq LLM                      = the EXPLANATION WRITER (explains it)
 
-Build status: PHASE 3 (Groq integration)
+Build status: PHASE 4 (complete interface)
     Phase 1 (done): configuration, secure secrets loading, size charts,
                     size-chart integrity checks, welcome screen
     Phase 2 (done): input validation, unit conversion, deterministic size
                     matching, fit preference, fit indicator, measurement form
     Phase 3 (done): Groq explanations with model check, safe error handling,
                     response validation and a standard fallback explanation
+    Phase 4 (done): polished results card, visual measurement comparison,
+                    start-over, privacy note, model auto-selection, owner
+                    diagnostics, safer display of AI text
     Coming next:
-        - Phase 4: polished results screen and full workflow review
+        - Phase 5: security review and full test pass
 """
 
 # =============================================================================
@@ -25,7 +28,11 @@ Build status: PHASE 3 (Groq integration)
 # =============================================================================
 from __future__ import annotations
 
+import hashlib
+import html
+import json
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -36,6 +43,7 @@ from pydantic import (
     Field,
     SecretStr,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -45,7 +53,7 @@ from pydantic import (
 # =============================================================================
 APP_NAME = "AI Size Recommendation Assistant"
 APP_ICON = "📏"
-BUILD_LABEL = "Phase 3 of 6"
+BUILD_LABEL = "Phase 4 of 6"
 
 # Units a customer may choose. All size charts are stored in centimeters,
 # and every customer measurement is converted to cm before matching.
@@ -132,6 +140,14 @@ class GroqSettings(BaseModel):
     temperature: float = Field(default=DEFAULT_GROQ_TEMPERATURE, ge=0.0, le=1.0)
     max_tokens: int = Field(default=DEFAULT_GROQ_MAX_TOKENS, ge=50, le=1000)
     timeout: float = Field(default=DEFAULT_GROQ_TIMEOUT, ge=5.0, le=60.0)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def clean_model_name(cls, value):
+        """Remove spaces and stray quotes, e.g. ' "openai/gpt-oss-20b" '."""
+        if isinstance(value, str):
+            value = value.strip().strip('"').strip("'").strip()
+        return value
 
     @property
     def has_api_key(self) -> bool:
@@ -1114,16 +1130,58 @@ def classify_groq_error(error: Exception) -> str:
     return "unexpected_error"
 
 
-def check_groq_model(client, model: str) -> str:
-    """Confirm the configured model is available to THIS account.
+# If the configured model isn't available to this key, the app uses the first
+# of these that IS available. This is only a preference order: every model is
+# checked against the live list for this key before it is used.
+FALLBACK_MODELS = (
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+)
 
-    Run once per browser session (see get_explanation), not on every page load.
+
+@dataclass
+class ModelCheck:
+    status: str                 # "ok" or a GROQ_STATUS_MESSAGES key
+    model: Optional[str] = None # the model the app will actually use
+    note: str = ""              # shown in the sidebar for the store owner
+    available: list[str] = field(default_factory=list)
+
+
+def resolve_groq_model(client, configured_model: str) -> ModelCheck:
+    """Find a model this API key can actually use.
+
+    Uses Groq's model LIST (one request) rather than looking up one model by
+    ID, which is more reliable for IDs containing '/' and shows us exactly
+    which models the key can access.
     """
     try:
-        client.models.retrieve(model)
-        return "ok"
+        response = client.models.list()
     except Exception as error:
-        return classify_groq_error(error)
+        return ModelCheck(classify_groq_error(error))
+
+    available = sorted(
+        model.id for model in getattr(response, "data", []) or []
+        if getattr(model, "id", None) and getattr(model, "active", True) is not False
+    )
+    if configured_model in available:
+        return ModelCheck("ok", configured_model, available=available)
+
+    for candidate in FALLBACK_MODELS:
+        if candidate in available:
+            return ModelCheck(
+                "ok", candidate,
+                note=f"'{configured_model}' isn't available to this API key, "
+                     f"so '{candidate}' is being used instead.",
+                available=available,
+            )
+    return ModelCheck(
+        "model_unavailable",
+        note=f"'{configured_model}' isn't available to this API key, and none of "
+             "the fallback models are either.",
+        available=available,
+    )
 
 
 # =============================================================================
@@ -1231,14 +1289,23 @@ def build_standard_explanation(result: Recommendation) -> str:
 SIZE_NAME_PATTERN = r"(XXL|XL|XS|S|M|L)"
 
 
+def sanitize_ai_markdown(text: str) -> str:
+    """Keep the AI reply to plain formatted text: no images, links, headings,
+    or math. (HTML is already shown as text by Streamlit.)"""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)          # images
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)     # links -> text
+    text = re.sub(r"https?://\S+", "", text)                    # bare URLs
+    text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)  # headings
+    text = text.replace("$", "\\$")                              # no LaTeX
+    return text.strip()
+
+
 def validate_ai_explanation(text: Optional[str], result: Recommendation) -> Optional[str]:
     """Return a safe, trimmed explanation, or None if it can't be trusted.
 
     Checks: not empty; mentions the recommended size; never presents another
     size as THE recommendation; trimmed to a sensible length.
     """
-    import re
-
     if not text or not text.strip():
         return None
     cleaned = text.strip()
@@ -1255,6 +1322,7 @@ def validate_ai_explanation(text: Optional[str], result: Recommendation) -> Opti
         if size.upper() not in allowed and size.upper() != (result.alternative or ""):
             return None
 
+    cleaned = sanitize_ai_markdown(cleaned)
     if len(cleaned) > MAX_EXPLANATION_CHARS:
         cleaned = cleaned[:MAX_EXPLANATION_CHARS].rsplit(" ", 1)[0] + "…"
     return cleaned
@@ -1262,8 +1330,6 @@ def validate_ai_explanation(text: Optional[str], result: Recommendation) -> Opti
 
 def request_ai_explanation(client, settings: GroqSettings, result: Recommendation) -> Explanation:
     """Call Groq once and return a validated explanation (or a safe fallback)."""
-    import json
-
     standard = build_standard_explanation(result)
     payload = json.dumps(build_ai_payload(result), ensure_ascii=False)
     messages = [
@@ -1307,9 +1373,6 @@ def get_explanation(
     Streamlit reruns the whole script on every click, so explanations are cached
     in the session by their exact input. The model check also runs only once.
     """
-    import hashlib
-    import json
-
     standard = build_standard_explanation(result)
     if not settings.has_api_key:
         return Explanation(standard, "standard", "not_configured")
@@ -1328,20 +1391,20 @@ def get_explanation(
         st.session_state["groq_status"] = explanation.status
         return explanation
 
-    # Check the model once per session. Temporary problems aren't remembered,
-    # so the check runs again next time.
-    model_status = st.session_state.get("groq_model_status")
-    if model_status is None:
-        model_status = check_groq_model(client, settings.model)
-        if model_status in ("ok", "auth_error", "permission_error", "model_unavailable"):
-            st.session_state["groq_model_status"] = model_status
-    if model_status != "ok":
-        explanation = Explanation(standard, "standard", model_status,
-                                  CUSTOMER_NOTICES.get(model_status, DEFAULT_CUSTOMER_NOTICE))
-        st.session_state["groq_status"] = model_status
-        return explanation
+    # Find a usable model once per session. Temporary problems (timeouts,
+    # rate limits) aren't remembered, so the check runs again next time.
+    model_check: Optional[ModelCheck] = st.session_state.get("groq_model_check")
+    if model_check is None:
+        model_check = resolve_groq_model(client, settings.model)
+        if model_check.status in ("ok", "auth_error", "permission_error", "model_unavailable"):
+            st.session_state["groq_model_check"] = model_check
+    if model_check.status != "ok":
+        st.session_state["groq_status"] = model_check.status
+        return Explanation(standard, "standard", model_check.status,
+                           CUSTOMER_NOTICES.get(model_check.status, DEFAULT_CUSTOMER_NOTICE))
 
-    explanation = request_ai_explanation(client, settings, result)
+    active_settings = settings.model_copy(update={"model": model_check.model})
+    explanation = request_ai_explanation(client, active_settings, result)
     st.session_state["groq_status"] = explanation.status
     # Cache good answers, and permanent failures; retry temporary ones later.
     if explanation.status in ("ok", "invalid_response", "bad_request"):
@@ -1352,28 +1415,89 @@ def get_explanation(
 # =============================================================================
 # 11. STREAMLIT USER INTERFACE
 # =============================================================================
+# Colors use transparency so they read well in both light and dark themes.
 CUSTOM_CSS = """
 <style>
-    .block-container { max-width: 860px; padding-top: 2.5rem; }
-    .hero h1 { font-size: 2.1rem; margin-bottom: 0.25rem; }
+    .block-container { max-width: 860px; padding-top: 2.2rem; }
+    .hero h1 { font-size: 2.1rem; margin-bottom: 0.2rem; line-height: 1.2; }
     .hero p  { font-size: 1.05rem; opacity: 0.8; margin-top: 0; }
+
+    .result-hero {
+        display: flex; align-items: center; gap: 1.4rem; flex-wrap: wrap;
+        padding: 0.4rem 0 0.8rem 0;
+    }
+    .size-badge {
+        min-width: 5.5rem; height: 5.5rem; padding: 0 0.8rem;
+        border-radius: 18px; display: flex; align-items: center; justify-content: center;
+        font-size: 2.6rem; font-weight: 700; letter-spacing: 0.02em;
+        background: rgba(99, 102, 241, 0.14); color: rgb(99, 102, 241);
+        border: 2px solid rgba(99, 102, 241, 0.45);
+    }
+    .result-meta .eyebrow { font-size: 0.8rem; text-transform: uppercase;
+        letter-spacing: 0.08em; opacity: 0.65; margin: 0; }
+    .result-meta .title { font-size: 1.35rem; font-weight: 600; margin: 0.1rem 0 0.35rem 0; }
+    .result-meta .sub { font-size: 0.95rem; opacity: 0.8; margin: 0 0 0.45rem 0; }
+    .pill { display: inline-block; padding: 0.2rem 0.7rem; border-radius: 999px;
+        font-size: 0.85rem; font-weight: 600; }
+
+    .cmp-row { margin: 0.2rem 0 1.05rem 0; }
+    .cmp-head { display: flex; justify-content: space-between; gap: 0.6rem;
+        flex-wrap: wrap; font-size: 0.93rem; margin-bottom: 0.3rem; }
+    .cmp-label { font-weight: 600; }
+    .cmp-values { opacity: 0.8; }
+    .cmp-track { position: relative; height: 10px; border-radius: 999px;
+        background: rgba(128, 128, 128, 0.18); }
+    .cmp-zone { position: absolute; top: 0; height: 100%; border-radius: 999px;
+        background: rgba(34, 160, 90, 0.45); }
+    .cmp-marker { position: absolute; top: -4px; width: 4px; height: 18px;
+        border-radius: 2px; transform: translateX(-50%); background: currentColor; }
+    .cmp-verdict { font-size: 0.85rem; margin-top: 0.3rem; }
+    .cmp-verdict.ok { color: rgb(34, 160, 90); }
+    .cmp-verdict.warn { color: rgb(217, 130, 43); }
+
+    @media (max-width: 640px) {
+        .hero h1 { font-size: 1.6rem; }
+        .size-badge { min-width: 4.5rem; height: 4.5rem; font-size: 2.1rem; }
+    }
 </style>
 """
 
 FIT_INDICATOR_ICONS = {
     "Strong match": "🟢", "Good match": "🟡", "Borderline": "🟠", "Outside chart": "🔴",
 }
+FIT_INDICATOR_COLORS = {
+    "Strong match": "34, 160, 90",
+    "Good match": "190, 150, 20",
+    "Borderline": "217, 130, 43",
+    "Outside chart": "214, 69, 69",
+}
+
+# Session keys for the form inputs, so "Start over" can clear them.
+FORM_KEYS = ("age", "body_type", "height", "weight", "fit_preference") + tuple(
+    f"measure_{name}" for name in MEASUREMENT_LABELS
+)
+
+
+def html_block(markup: str) -> str:
+    """Remove indentation and blank lines so Markdown renders the HTML."""
+    return "\n".join(line.strip() for line in markup.splitlines() if line.strip())
+
+
+def reset_form() -> None:
+    """'Start over': clear the result and every form input."""
+    for key in ("result",) + FORM_KEYS:
+        st.session_state.pop(key, None)
 
 
 def render_header() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
     st.markdown(
-        f"""
+        html_block(f"""
         <div class="hero">
-            <h1>{APP_ICON} {APP_NAME}</h1>
+            <h1>{APP_ICON} {html.escape(APP_NAME)}</h1>
             <p>Find your size from your measurements and the product's own size chart.</p>
         </div>
-        """,
+        """),
         unsafe_allow_html=True,
     )
     if IS_SAMPLE_DATA:
@@ -1402,7 +1526,7 @@ def render_instructions() -> None:
 
 def render_customer_form(settings: GroqSettings) -> None:
     """Collect and validate the customer's details, then run the engine."""
-    st.subheader("Find your size")
+    st.subheader("1. Choose your product")
 
     # These sit outside the form so the measurement fields update instantly.
     col_product, col_chart = st.columns(2)
@@ -1421,19 +1545,23 @@ def render_customer_form(settings: GroqSettings) -> None:
     required = PRODUCTS[product]["required"]
     optional = PRODUCTS[product]["optional"]
 
+    st.subheader("2. Enter your details")
     with st.form("customer_form"):
-        st.markdown("**About you**")
         col_a, col_b = st.columns(2)
-        age = col_a.number_input("Age", value=None, step=1, key="age")
+        age = col_a.number_input("Age", value=None, step=1, key="age", placeholder="e.g. 30")
         body_type = col_b.selectbox(
             "Body type", BODY_TYPES, index=None, placeholder="Choose one", key="body_type",
         )
         col_c, col_d = st.columns(2)
         height = col_c.number_input(
             f"Height ({length_unit})", value=None, step=0.5, key="height",
+            placeholder="e.g. 175" if length_unit == "cm" else "e.g. 69",
             help="In inches? 5 ft 9 in = 69 in." if length_unit == "in" else None,
         )
-        weight = col_d.number_input(f"Weight ({weight_unit})", value=None, step=0.5, key="weight")
+        weight = col_d.number_input(
+            f"Weight ({weight_unit})", value=None, step=0.5, key="weight",
+            placeholder="e.g. 72" if weight_unit == "kg" else "e.g. 160",
+        )
         fit_preference = st.radio(
             "Fit preference", FIT_PREFERENCES, index=1, horizontal=True, key="fit_preference",
             help="Slim = close to the body. Regular = standard ease. Loose = relaxed and roomy.",
@@ -1485,7 +1613,33 @@ def render_customer_form(settings: GroqSettings) -> None:
     result: Optional[Recommendation] = st.session_state.get("result")
     # Hide an old result if the customer has switched product or chart since.
     if result and (result.product, result.chart_category) == (product, chart_category):
+        st.subheader("3. Your result")
         render_result(result, settings)
+        st.button("Start over", on_click=reset_form, key="start_over")
+
+
+def comparison_bar_html(row: ComparisonRow, size: str, unit: str) -> str:
+    """One measurement as a bar: green zone = the size's range, line = you."""
+    low, high = row.size_range
+    width = high - low
+    track_start, track_span = low - width / 2, width * 2
+    marker = (row.value_cm - track_start) / track_span * 100
+    marker = min(98.0, max(2.0, marker))
+    css_class = "ok" if row.verdict == "Within range" else "warn"
+    return html_block(f"""
+    <div class="cmp-row">
+        <div class="cmp-head">
+            <span class="cmp-label">{html.escape(MEASUREMENT_LABELS[row.measurement])}</span>
+            <span class="cmp-values">You: {html.escape(format_length(row.value_cm, unit))}
+                · Size {html.escape(size)}: {html.escape(format_range(row.size_range, unit))}</span>
+        </div>
+        <div class="cmp-track">
+            <div class="cmp-zone" style="left:25%; width:50%;"></div>
+            <div class="cmp-marker" style="left:{marker:.1f}%;"></div>
+        </div>
+        <div class="cmp-verdict {css_class}">{html.escape(row.verdict)}</div>
+    </div>
+    """)
 
 
 def render_result(result: Recommendation, settings: GroqSettings) -> None:
@@ -1497,52 +1651,66 @@ def render_result(result: Recommendation, settings: GroqSettings) -> None:
 
     if result.status == "no_fit":
         with st.container(border=True):
-            st.markdown("### 🔴 No size on this chart fits")
+            st.markdown("#### 🔴 No size on this chart fits")
             st.write(result.message)
+            st.caption(
+                "We'd rather tell you than guess. Measuring again carefully often "
+                "fixes this; if it doesn't, this product's size range may not suit you."
+            )
         return
 
+    color = FIT_INDICATOR_COLORS.get(result.fit_indicator, "128, 128, 128")
+    icon = FIT_INDICATOR_ICONS.get(result.fit_indicator, "")
     with st.container(border=True):
-        col_size, col_fit, col_indicator = st.columns(3)
-        col_size.metric("Recommended size", result.size)
-        col_fit.metric("Fit preference", result.fit_preference)
-        col_indicator.metric(
-            "Fit indicator",
-            f"{FIT_INDICATOR_ICONS.get(result.fit_indicator, '')} {result.fit_indicator}",
+        # ---- Headline ----
+        st.markdown(
+            html_block(f"""
+            <div class="result-hero">
+                <div class="size-badge">{html.escape(result.size)}</div>
+                <div class="result-meta">
+                    <p class="eyebrow">Recommended size</p>
+                    <p class="title">Size {html.escape(result.size)}</p>
+                    <p class="sub">{html.escape(result.product)} · {html.escape(result.chart_category)}
+                        chart · {html.escape(result.fit_preference)} fit</p>
+                    <span class="pill" style="background: rgba({color}, 0.16); color: rgb({color});">
+                        {icon} {html.escape(result.fit_indicator)}</span>
+                </div>
+            </div>
+            """),
+            unsafe_allow_html=True,
         )
         st.caption(result.fit_indicator_reason)
 
         if result.alternative:
-            st.info(f"**Alternative: {result.alternative}** — {result.alternative_reason}")
-
-        render_explanation(result, settings)
-
-        st.markdown(f"**Your measurements vs. size {result.size}**")
-        rows = [
-            {
-                "Measurement": MEASUREMENT_LABELS[row.measurement],
-                "You": format_length(row.value_cm, unit),
-                f"Size {result.size}": format_range(row.size_range, unit),
-                "Result": row.verdict,
-            }
-            for row in result.comparisons
-        ]
-        st.dataframe(rows, hide_index=True, width="stretch")
+            st.info(f"**Also consider size {result.alternative}:** {result.alternative_reason}")
 
         for warning in result.warnings:
             st.warning(warning, icon="⚠️")
+
+        # ---- Explanation ----
+        render_explanation(result, settings)
+
+        # ---- Measurement comparison ----
+        st.markdown(f"**Your measurements vs. size {result.size}**")
+        st.caption("The green zone is the range size "
+                   f"{result.size} is designed for. The line is you.")
+        st.markdown(
+            "\n".join(comparison_bar_html(row, result.size, unit) for row in result.comparisons),
+            unsafe_allow_html=True,
+        )
         if result.missing_optional:
             missing = ", ".join(MEASUREMENT_LABELS[m].lower() for m in result.missing_optional)
             st.caption(f"For a more accurate result, add your {missing}.")
-
-        with st.expander("How this size was chosen"):
-            for step in result.decision_steps:
-                st.markdown(f"- {step}")
 
         st.caption(
             "This is an estimate based on the product's size chart, not a guarantee of fit."
         )
 
-    with st.expander("What does the fit indicator mean?"):
+    col_left, col_right = st.columns(2)
+    with col_left.expander("How this size was chosen"):
+        for step in result.decision_steps:
+            st.markdown(f"- {step}")
+    with col_right.expander("What does the fit indicator mean?"):
         st.caption("It's a rule-based category, not a probability.")
         for name, rule in FIT_INDICATOR_RULES.items():
             st.markdown(f"- {FIT_INDICATOR_ICONS[name]} **{name}:** {rule}")
@@ -1563,11 +1731,21 @@ def render_explanation(result: Recommendation, settings: GroqSettings) -> None:
     st.markdown(explanation.text)
     if explanation.source == "ai":
         st.caption(
-            "Explanation written by AI from your measurements and the size chart. "
+            "✨ Explanation written by AI from your measurements and the size chart. "
             "The size itself was chosen by our sizing rules, not by the AI."
         )
     elif explanation.notice:
         st.caption(explanation.notice)
+
+
+def render_privacy_note() -> None:
+    with st.expander("Your privacy"):
+        st.markdown(
+            "- Your details are used only to calculate your size and are not stored.\n"
+            "- To write the explanation, we send the AI service only the product, "
+            "your fit preference, your body measurements and the result.\n"
+            "- Your age, height, weight and body type are never sent to the AI."
+        )
 
 
 def render_size_charts() -> None:
@@ -1592,22 +1770,37 @@ def render_status(settings: GroqSettings, config_warnings: list[str]) -> None:
     with st.sidebar:
         st.markdown("### App status")
         st.success("Size engine: ready", icon="✅")
+
         status = st.session_state.get("groq_status")
-        if settings.has_api_key and status in (None, "ok"):
+        model_check: Optional[ModelCheck] = st.session_state.get("groq_model_check")
+        if not settings.has_api_key:
+            st.warning(
+                "AI explanations: not set up. Size recommendations still work without them.",
+                icon="⚠️",
+            )
+        elif status in (None, "ok"):
             label = GROQ_STATUS_MESSAGES["ok"] if status else "AI explanations: key found"
             st.success(label, icon="✅")
-            st.caption(f"Model: {settings.model}")
-        elif settings.has_api_key:
+        else:
             st.warning(
                 GROQ_STATUS_MESSAGES.get(status, GROQ_STATUS_MESSAGES["unexpected_error"])
                 + ". Size recommendations still work.",
                 icon="⚠️",
             )
-        else:
-            st.warning(
-                "AI explanations: not set up. Size recommendations still work without them.",
-                icon="⚠️",
-            )
+
+        if settings.has_api_key:
+            with st.expander("AI diagnostics (for the store owner)"):
+                st.caption(f"Configured model: `{settings.model}`")
+                if model_check is None:
+                    st.caption("Checked when the first size is recommended.")
+                else:
+                    if model_check.model:
+                        st.caption(f"Model in use: `{model_check.model}`")
+                    if model_check.note:
+                        st.caption(model_check.note)
+                    if model_check.available:
+                        st.caption("Models available to this key:")
+                        st.code("\n".join(model_check.available[:15]), language=None)
         for message in config_warnings:
             st.warning(message, icon="⚠️")
         st.caption(f"Build: {BUILD_LABEL}")
@@ -1634,6 +1827,7 @@ def main() -> None:
     render_customer_form(settings)
     st.divider()
     render_size_charts()
+    render_privacy_note()
     # Rendered last so it reflects any Groq call made on this run.
     render_status(settings, config_warnings)
 
