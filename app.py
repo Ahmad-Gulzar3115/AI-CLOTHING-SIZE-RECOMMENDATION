@@ -9,17 +9,14 @@ Architecture (one rule that never changes):
     Python recommendation engine = the DECISION MAKER (picks the size)
     Groq LLM                      = the EXPLANATION WRITER (explains it)
 
-Build status: PHASE 1 (project setup)
-    Done in this phase:
-        - Application configuration
-        - Secure loading of Groq settings from Streamlit secrets
-        - Product size charts (illustrative sample data)
-        - Size-chart integrity checks
-        - Welcome screen
+Build status: PHASE 2 (core recommendation engine)
+    Phase 1 (done): configuration, secure secrets loading, size charts,
+                    size-chart integrity checks, welcome screen
+    Phase 2 (done): input validation, unit conversion, deterministic size
+                    matching, fit preference, fit indicator, measurement form
     Coming next:
-        - Phase 2: input validation, unit conversion, size matching engine
-        - Phase 3: Groq explanations
-        - Phase 4: customer form and results screen
+        - Phase 3: Groq explanations (the engine already works without them)
+        - Phase 4: polished results screen
 """
 
 # =============================================================================
@@ -27,10 +24,19 @@ Build status: PHASE 1 (project setup)
 # =============================================================================
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass, field
 from typing import Optional
 
 import streamlit as st
-from pydantic import BaseModel, Field, SecretStr, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
 
 
 # =============================================================================
@@ -38,14 +44,20 @@ from pydantic import BaseModel, Field, SecretStr, ValidationError
 # =============================================================================
 APP_NAME = "AI Size Recommendation Assistant"
 APP_ICON = "📏"
+BUILD_LABEL = "Phase 2 of 6"
 
-# The units a customer may choose. All size charts are stored in centimeters,
-# and every customer measurement will be converted to cm before matching.
+# Units a customer may choose. All size charts are stored in centimeters,
+# and every customer measurement is converted to cm before matching.
 LENGTH_UNITS = ("cm", "in")
 WEIGHT_UNITS = ("kg", "lb")
+UNIT_NAMES = {"cm": "Centimeters", "in": "Inches", "kg": "Kilograms", "lb": "Pounds"}
 CHART_UNIT = "cm"
 
+CM_PER_INCH = 2.54
+KG_PER_POUND = 0.45359237
+
 FIT_PREFERENCES = ("Slim", "Regular", "Loose")
+BODY_TYPES = ("Slim", "Average", "Athletic / muscular", "Broad or fuller build")
 
 # Human-friendly names for each measurement the app understands.
 MEASUREMENT_LABELS = {
@@ -56,9 +68,17 @@ MEASUREMENT_LABELS = {
     "inseam": "Inseam",
 }
 
-# Plausible adult body-measurement limits in cm. Values outside these limits
-# are almost certainly typing mistakes (e.g. 900 instead of 90). Phase 2 uses
-# them for input validation; Phase 1 uses them to sanity-check the charts.
+# Short "how to measure" help shown next to each input.
+MEASUREMENT_HELP = {
+    "chest": "Around the fullest part of your chest, under your arms, tape level.",
+    "waist": "Around your natural waist, usually just above the belly button.",
+    "hips": "Around the fullest part of your hips and seat.",
+    "shoulder": "Across your back, from one shoulder tip to the other.",
+    "inseam": "From the top of your inner thigh down to your ankle bone.",
+}
+
+# Plausible body-measurement limits in cm. Values outside these limits are
+# almost certainly typing mistakes (e.g. 900 instead of 90).
 PLAUSIBLE_RANGES_CM = {
     "chest": (50.0, 200.0),
     "waist": (40.0, 200.0),
@@ -66,6 +86,23 @@ PLAUSIBLE_RANGES_CM = {
     "shoulder": (25.0, 70.0),
     "inseam": (40.0, 110.0),
 }
+HEIGHT_RANGE_CM = (120.0, 230.0)
+WEIGHT_RANGE_KG = (30.0, 250.0)
+AGE_RANGE = (13, 100)  # The charts are adult/teen charts, not children's.
+
+# ---- Recommendation engine settings (explained in section 7) ----
+# A measurement in the bottom or top 15% of a size's range is "near the edge".
+EDGE_ZONE = 0.15
+# Loose fit moves up one size when you're in the upper half of your size.
+LOOSE_SIZE_UP_FROM = 0.5
+# Slim fit offers the smaller size as an alternative when you're in the
+# bottom 30% of your size's range (it is never the main recommendation).
+SLIM_ALTERNATIVE_BELOW = 0.3
+# How far (in cm) outside the whole chart we still allow, with a warning.
+CHART_TOLERANCE_CM = 2.0
+# Measurements that describe length rather than girth. They never change
+# the size; they only warn that the garment may be long or short.
+LENGTH_MEASUREMENTS = {"inseam"}
 
 # Safe defaults for the Groq connection. Any value in secrets.toml overrides
 # these, but only if it passes validation (see GroqSettings below).
@@ -160,7 +197,183 @@ def load_groq_settings() -> tuple[GroqSettings, list[str]]:
 # =============================================================================
 # 4. PYDANTIC VALIDATION MODELS FOR CUSTOMER INPUT
 # =============================================================================
-# Added in Phase 2 (CustomerProfile, measurement models, unit validation).
+class CustomerProfile(BaseModel):
+    """Everything the customer typed, validated before anything uses it.
+
+    Numbers are kept in the units the customer chose; the *_cm / *_kg
+    properties give converted values for the engine. All problems are
+    collected and reported together, so the customer can fix them in one go.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    product: str
+    chart_category: str
+    age: Optional[int] = None
+    body_type: Optional[str] = None
+    fit_preference: Optional[str] = None
+    length_unit: str = "cm"
+    weight_unit: str = "kg"
+    height: Optional[float] = None
+    weight: Optional[float] = None
+    measurements: dict[str, Optional[float]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_everything(self) -> "CustomerProfile":
+        problems: list[str] = []
+
+        # Product and chart must exist, or nothing else can be checked.
+        if self.product not in PRODUCTS:
+            raise ValueError("Please choose a product from the list.")
+        product_config = PRODUCTS[self.product]
+        if self.chart_category not in product_config["charts"]:
+            raise ValueError(
+                f"There is no '{self.chart_category}' size chart for {self.product}."
+            )
+
+        # Units first, because the range checks below depend on them.
+        length_ok = self.length_unit in LENGTH_UNITS
+        weight_ok = self.weight_unit in WEIGHT_UNITS
+        if not length_ok:
+            problems.append("Length unit must be centimeters (cm) or inches (in).")
+        if not weight_ok:
+            problems.append("Weight unit must be kilograms (kg) or pounds (lb).")
+
+        # Age
+        if self.age is None:
+            problems.append("Please enter your age.")
+        elif not AGE_RANGE[0] <= self.age <= AGE_RANGE[1]:
+            problems.append(
+                f"Age must be between {AGE_RANGE[0]} and {AGE_RANGE[1]}. "
+                "This assistant uses teen and adult size charts."
+            )
+
+        # Choices
+        if self.body_type not in BODY_TYPES:
+            problems.append("Please choose a body type.")
+        if self.fit_preference not in FIT_PREFERENCES:
+            problems.append("Please choose a fit preference: Slim, Regular or Loose.")
+
+        # Height and weight
+        if length_ok:
+            problems += _check_number(
+                "Height", self.height, to_cm(self.height, self.length_unit)
+                if _is_positive_number(self.height) else None,
+                HEIGHT_RANGE_CM, self.length_unit, required=True,
+            )
+        if weight_ok:
+            problems += _check_number(
+                "Weight", self.weight, to_kg(self.weight, self.weight_unit)
+                if _is_positive_number(self.weight) else None,
+                WEIGHT_RANGE_KG, self.weight_unit, required=True,
+            )
+
+        # Body measurements
+        allowed = product_config["required"] + product_config["optional"]
+        for name in self.measurements:
+            if name not in allowed:
+                problems.append(
+                    f"'{name}' is not a measurement used for {self.product}."
+                )
+        for name in allowed:
+            value = self.measurements.get(name)
+            label = MEASUREMENT_LABELS[name]
+            required = name in product_config["required"]
+            if value is None and required:
+                problems.append(f"{label} is required for {self.product}.")
+                continue
+            if value is None or not length_ok:
+                continue
+            converted = to_cm(value, self.length_unit) if _is_positive_number(value) else None
+            problems += _check_number(
+                label, value, converted, PLAUSIBLE_RANGES_CM[name],
+                self.length_unit, required=required,
+            )
+
+        if problems:
+            raise ValueError("\n".join(problems))
+        return self
+
+    # ---- Converted values used by the engine ----
+    @property
+    def height_cm(self) -> float:
+        return to_cm(self.height, self.length_unit)
+
+    @property
+    def weight_kg(self) -> float:
+        return to_kg(self.weight, self.weight_unit)
+
+    @property
+    def measurements_cm(self) -> dict[str, float]:
+        """Only the measurements the customer actually gave, in cm."""
+        return {
+            name: to_cm(value, self.length_unit)
+            for name, value in self.measurements.items()
+            if value is not None
+        }
+
+
+def _is_positive_number(value: Optional[float]) -> bool:
+    return value is not None and math.isfinite(value) and value > 0
+
+
+def _check_number(
+    label: str,
+    value: Optional[float],
+    value_in_base_unit: Optional[float],
+    allowed_range: tuple[float, float],
+    unit: str,
+    required: bool,
+) -> list[str]:
+    """Shared checks for one number: present, finite, positive, plausible."""
+    if value is None:
+        return [f"Please enter your {label.lower()}."] if required else []
+    if not math.isfinite(value):
+        return [f"{label} must be a normal number."]
+    if value <= 0:
+        return [f"{label} must be greater than zero."]
+    low, high = allowed_range
+    if not low <= value_in_base_unit <= high:
+        # Show the allowed range in the customer's own unit.
+        to_user = from_cm if unit in LENGTH_UNITS else from_kg
+        return [
+            f"{label} of {value:g} {unit} looks unusual. Please check it "
+            f"(expected roughly {to_user(low, unit):.0f}–{to_user(high, unit):.0f} {unit})."
+        ]
+    return []
+
+
+# Friendly names for Pydantic's own type errors (e.g. text typed as a number).
+FIELD_LABELS = {
+    "age": "Age", "height": "Height", "weight": "Weight",
+    "product": "Product", "chart_category": "Size chart",
+    "body_type": "Body type", "fit_preference": "Fit preference",
+    "length_unit": "Length unit", "weight_unit": "Weight unit",
+}
+
+
+def validate_customer_input(raw: dict) -> tuple[Optional[CustomerProfile], list[str]]:
+    """Turn raw form data into a CustomerProfile, or a list of clear errors."""
+    try:
+        return CustomerProfile(**raw), []
+    except ValidationError as exc:
+        messages: list[str] = []
+        for error in exc.errors():
+            text = error.get("msg", "Invalid value.")
+            if text.startswith("Value error, "):
+                messages.extend(text.removeprefix("Value error, ").split("\n"))
+            else:
+                location = [str(part) for part in error.get("loc", ())]
+                name = location[0] if location else "input"
+                if name == "measurements" and len(location) > 1:
+                    label = MEASUREMENT_LABELS.get(location[1], location[1])
+                else:
+                    label = FIELD_LABELS.get(name, name)
+                messages.append(f"{label}: please enter a valid value.")
+        return None, messages
+    except Exception:
+        # Never show internal details to the customer.
+        return None, ["Something went wrong while checking your details. Please try again."]
 
 
 # =============================================================================
@@ -355,22 +568,449 @@ def validate_size_charts(products: dict) -> list[str]:
 def get_size_chart(product: str, category: str) -> Optional[dict]:
     """Return one product's chart for one category, or None if it doesn't exist.
 
-    The engine (Phase 2) will only ever read sizes through this function,
+    The engine only ever reads sizes through this function,
     so it can never recommend a size from a chart that isn't there.
     """
     return PRODUCTS.get(product, {}).get("charts", {}).get(category)
 
 
+
 # =============================================================================
 # 6. MEASUREMENT CONVERSION FUNCTIONS
 # =============================================================================
-# Added in Phase 2 (cm/in and kg/lb conversion).
+def to_cm(value: float, unit: str) -> float:
+    """Convert a length to centimeters."""
+    if unit == "cm":
+        return float(value)
+    if unit == "in":
+        return float(value) * CM_PER_INCH
+    raise ValueError(f"Unsupported length unit: {unit}")
+
+
+def from_cm(value_cm: float, unit: str) -> float:
+    """Convert centimeters back to the customer's chosen unit."""
+    if unit == "cm":
+        return value_cm
+    if unit == "in":
+        return value_cm / CM_PER_INCH
+    raise ValueError(f"Unsupported length unit: {unit}")
+
+
+def to_kg(value: float, unit: str) -> float:
+    """Convert a weight to kilograms."""
+    if unit == "kg":
+        return float(value)
+    if unit == "lb":
+        return float(value) * KG_PER_POUND
+    raise ValueError(f"Unsupported weight unit: {unit}")
+
+
+def from_kg(value_kg: float, unit: str) -> float:
+    """Convert kilograms back to the customer's chosen unit."""
+    if unit == "kg":
+        return value_kg
+    if unit == "lb":
+        return value_kg / KG_PER_POUND
+    raise ValueError(f"Unsupported weight unit: {unit}")
+
+
+def format_length(value_cm: float, unit: str) -> str:
+    """96.0 cm -> '96 cm'; 96.52 cm in inches -> '38 in'."""
+    return f"{round(from_cm(value_cm, unit), 1):g} {unit}"
+
+
+def format_range(bounds: tuple[float, float], unit: str) -> str:
+    low, high = bounds
+    return f"{round(from_cm(low, unit), 1):g}–{round(from_cm(high, unit), 1):g} {unit}"
 
 
 # =============================================================================
 # 7. SIZE RECOMMENDATION ENGINE
 # =============================================================================
-# Added in Phase 2 (deterministic matching, fit preference, fit indicator).
+# How the engine decides (deterministic: same input -> same answer):
+#
+#   Step 1  Each measurement is matched to the size whose RANGE contains it.
+#           A value exactly on the border of two sizes counts as "between
+#           sizes": Slim takes the smaller one, Regular/Loose the larger one.
+#   Step 2  REQUIRED measurements decide the base size. If several are
+#           required, the largest matching size wins (too small is worse
+#           than too big). If a required measurement is far outside the
+#           whole chart, NO size is recommended.
+#   Step 3  Fit preference adjusts the result:
+#             Regular  keeps the base size. Near the top of the range it
+#                      offers the next size up as an alternative; near the
+#                      bottom, the next size down.
+#             Loose    moves up one size if you're in the upper half of the
+#                      base size's range; otherwise offers it as alternative.
+#             Slim     keeps the base size (never smaller than your body).
+#                      Offers the smaller size only as an alternative, when
+#                      you're in the bottom 30% of the range.
+#   Step 4  OPTIONAL girth measurements (waist, hips, shoulder) never move the
+#           size down. If one matches a LARGER size, we warn that the garment
+#           may feel tight there and offer that size as the alternative.
+#           Length measurements (inseam) only warn "may be long/short".
+#   Step 5  Fit indicator (a category, not a probability):
+#             Outside chart  a required measurement is beyond the chart
+#             Borderline     near a range edge, slightly outside the chart,
+#                            an optional measurement points to a larger size,
+#                            or the garment length may not suit you
+#             Strong match   none of the above, and every optional
+#                            measurement was given and agrees
+#             Good match     none of the above, but some optional
+#                            measurements are missing
+#
+# Height, weight, age and body type do NOT pick the size: only measurements
+# that appear on the product's chart do. They're used as context later.
+
+FIT_INDICATOR_RULES = {
+    "Strong match": "Every measurement you gave fits the recommended size, none "
+                    "is near the edge of its range, and no optional "
+                    "measurement is missing.",
+    "Good match": "Your required measurement fits comfortably, but some optional "
+                  "measurements were not given, so we couldn't confirm everything.",
+    "Borderline": "A measurement is near the edge of a size range, slightly outside "
+                  "the chart, points to a different size, or the length may not suit you.",
+    "Outside chart": "A required measurement is beyond the sizes this product "
+                     "offers, so no size is recommended.",
+}
+
+
+@dataclass
+class MeasurementMatch:
+    """Which size one measurement points to, and how well it sits in it."""
+
+    measurement: str
+    value_cm: float
+    size: Optional[str]
+    # within | between_sizes | gap | below_chart_close | above_chart_close
+    # | below_chart | above_chart
+    status: str
+    position: Optional[float] = None  # 0.0 = bottom of range, 1.0 = top
+    gap_cm: float = 0.0               # distance outside the chart, if any
+
+
+@dataclass
+class ComparisonRow:
+    measurement: str
+    value_cm: float
+    size_range: tuple[float, float]
+    verdict: str
+
+
+@dataclass
+class Recommendation:
+    status: str  # "recommended" | "no_fit" | "error"
+    product: str
+    chart_category: str
+    fit_preference: str
+    length_unit: str = "cm"
+    size: Optional[str] = None
+    base_size: Optional[str] = None
+    alternative: Optional[str] = None
+    alternative_reason: str = ""
+    fit_indicator: str = ""
+    fit_indicator_reason: str = ""
+    message: str = ""
+    comparisons: list[ComparisonRow] = field(default_factory=list)
+    decision_steps: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    missing_optional: list[str] = field(default_factory=list)
+
+
+def _distance_outside(value: float, bounds: tuple[float, float]) -> float:
+    low, high = bounds
+    if value < low:
+        return low - value
+    if value > high:
+        return value - high
+    return 0.0
+
+
+def _position_in_range(value: float, bounds: tuple[float, float]) -> float:
+    low, high = bounds
+    return min(1.0, max(0.0, (value - low) / (high - low)))
+
+
+def match_measurement(
+    chart: dict, measurement: str, value_cm: float, fit_preference: str
+) -> MeasurementMatch:
+    """Step 1: find the size whose range contains this measurement."""
+    sizes = list(chart)
+    containing = [
+        size for size in sizes
+        if chart[size][measurement][0] <= value_cm <= chart[size][measurement][1]
+    ]
+
+    if containing:
+        if len(containing) > 1:
+            # Exactly on the border between two sizes.
+            size = containing[0] if fit_preference == "Slim" else containing[-1]
+            status = "between_sizes"
+        else:
+            size, status = containing[0], "within"
+        return MeasurementMatch(
+            measurement, value_cm, size, status,
+            position=_position_in_range(value_cm, chart[size][measurement]),
+        )
+
+    smallest_low = chart[sizes[0]][measurement][0]
+    largest_high = chart[sizes[-1]][measurement][1]
+
+    if value_cm < smallest_low:
+        gap = smallest_low - value_cm
+        if gap <= CHART_TOLERANCE_CM:
+            return MeasurementMatch(measurement, value_cm, sizes[0],
+                                    "below_chart_close", 0.0, gap)
+        return MeasurementMatch(measurement, value_cm, None, "below_chart", None, gap)
+
+    if value_cm > largest_high:
+        gap = value_cm - largest_high
+        if gap <= CHART_TOLERANCE_CM:
+            return MeasurementMatch(measurement, value_cm, sizes[-1],
+                                    "above_chart_close", 1.0, gap)
+        return MeasurementMatch(measurement, value_cm, None, "above_chart", None, gap)
+
+    # Falls in a gap between two ranges: nearest size wins, ties go larger.
+    size = min(
+        sizes,
+        key=lambda s: (_distance_outside(value_cm, chart[s][measurement]), -sizes.index(s)),
+    )
+    return MeasurementMatch(
+        measurement, value_cm, size, "gap",
+        position=_position_in_range(value_cm, chart[size][measurement]),
+    )
+
+
+def _compare(value_cm: float, bounds: tuple[float, float], measurement: str, unit: str) -> str:
+    """Describe how a measurement sits against one size's range."""
+    low, high = bounds
+    if low <= value_cm <= high:
+        return "Within range"
+    if measurement in LENGTH_MEASUREMENTS:
+        if value_cm < low:
+            return f"{format_length(low - value_cm, unit)} shorter (garment may be long)"
+        return f"{format_length(value_cm - high, unit)} longer (garment may be short)"
+    if value_cm < low:
+        return f"{format_length(low - value_cm, unit)} below range (roomier)"
+    return f"{format_length(value_cm - high, unit)} above range (tighter)"
+
+
+def recommend_size(profile: CustomerProfile) -> Recommendation:
+    """Run the deterministic recommendation for a validated customer profile."""
+    unit = profile.length_unit
+    fit = profile.fit_preference
+    result = Recommendation(
+        status="error", product=profile.product,
+        chart_category=profile.chart_category, fit_preference=fit, length_unit=unit,
+    )
+
+    chart = get_size_chart(profile.product, profile.chart_category)
+    product_config = PRODUCTS.get(profile.product)
+    if not chart or not product_config:
+        result.message = "This product's size chart is not available, so no size can be recommended."
+        return result
+
+    order = list(chart)
+    required = product_config["required"]
+    optional = product_config["optional"]
+    measurements = profile.measurements_cm
+    result.missing_optional = [m for m in optional if m not in measurements]
+    borderline: list[str] = []
+    steps = result.decision_steps
+
+    # ---- Step 1 & 2: required measurements decide the base size ----
+    required_matches: list[MeasurementMatch] = []
+    for name in required:
+        if name not in measurements:
+            result.message = f"{MEASUREMENT_LABELS[name]} is needed to recommend a size."
+            return result
+        match = match_measurement(chart, name, measurements[name], fit)
+        label = MEASUREMENT_LABELS[name]
+        value_text = format_length(match.value_cm, unit)
+
+        if match.size is None:
+            first, last = order[0], order[-1]
+            result.status = "no_fit"
+            result.fit_indicator = "Outside chart"
+            result.fit_indicator_reason = FIT_INDICATOR_RULES["Outside chart"]
+            if match.status == "below_chart":
+                result.message = (
+                    f"Your {label.lower()} ({value_text}) is "
+                    f"{format_length(match.gap_cm, unit)} smaller than the smallest size, "
+                    f"{first} (starts at {format_length(chart[first][name][0], unit)}). "
+                    "Every size on this chart would be noticeably loose, so we can't "
+                    "recommend one. Please double-check the measurement, or look for a "
+                    "smaller or petite range."
+                )
+            else:
+                result.message = (
+                    f"Your {label.lower()} ({value_text}) is "
+                    f"{format_length(match.gap_cm, unit)} larger than the largest size, "
+                    f"{last} (up to {format_length(chart[last][name][1], unit)}). "
+                    "Every size on this chart would be too tight, so we can't recommend "
+                    "one. Please double-check the measurement, or look for an extended "
+                    "size range."
+                )
+            steps.append(result.message)
+            return result
+
+        size_range = format_range(chart[match.size][name], unit)
+        if match.status == "within":
+            steps.append(f"Your {label.lower()} ({value_text}) is inside size "
+                         f"{match.size}'s range ({size_range}).")
+        elif match.status == "between_sizes":
+            steps.append(f"Your {label.lower()} ({value_text}) sits exactly between two "
+                         f"sizes; with a {fit.lower()} fit we start from {match.size}.")
+            borderline.append(f"Your {label.lower()} is exactly between two sizes.")
+        elif match.status == "gap":
+            steps.append(f"Your {label.lower()} ({value_text}) falls between size ranges; "
+                         f"the nearest is {match.size} ({size_range}).")
+            borderline.append(f"Your {label.lower()} falls between two size ranges.")
+        else:  # just outside the chart, within tolerance
+            direction = "below" if match.status == "below_chart_close" else "above"
+            steps.append(f"Your {label.lower()} ({value_text}) is slightly {direction} the "
+                         f"chart, so the closest size is {match.size}.")
+            borderline.append(f"Your {label.lower()} is slightly outside this chart.")
+            result.warnings.append(
+                f"Your {label.lower()} is {format_length(match.gap_cm, unit)} {direction} "
+                f"the chart. Size {match.size} is the closest available, but it may feel "
+                f"{'loose' if direction == 'below' else 'tight'}."
+            )
+        required_matches.append(match)
+
+    primary = max(required_matches, key=lambda m: order.index(m.size))
+    base = primary.size
+    result.base_size = base
+    if len(required_matches) > 1:
+        steps.append(f"Using the largest size your required measurements point to: {base}.")
+
+    # ---- Step 3: fit preference ----
+    index = order.index(base)
+    larger = order[index + 1] if index + 1 < len(order) else None
+    smaller = order[index - 1] if index > 0 else None
+    position = primary.position if primary.position is not None else 0.5
+    primary_label = MEASUREMENT_LABELS[primary.measurement].lower()
+    recommended, alternative, alternative_reason = base, None, ""
+
+    if fit == "Loose":
+        if position >= LOOSE_SIZE_UP_FROM and larger:
+            recommended = larger
+            alternative, alternative_reason = base, (
+                f"choose {base} if you want it closer to the body; it matches your "
+                f"{primary_label} directly."
+            )
+            steps.append(f"Loose fit: you're in the upper half of {base}'s range, so we "
+                         f"moved up one size to {larger} for extra room.")
+        else:
+            if larger:
+                alternative, alternative_reason = larger, (
+                    f"choose {larger} if you want it even roomier."
+                )
+            steps.append(f"Loose fit: you're in the lower half of {base}'s range, so "
+                         f"{base} already leaves room.")
+    elif fit == "Slim":
+        steps.append(f"Slim fit: we keep {base}, because a smaller size would be below "
+                     "your body measurement.")
+        if position <= SLIM_ALTERNATIVE_BELOW and smaller:
+            alternative, alternative_reason = smaller, (
+                f"only if you like a very close fit: your {primary_label} is "
+                f"{format_length(primary.value_cm - chart[smaller][primary.measurement][1], unit)} "
+                f"above {smaller}'s range, so it will feel tight."
+            )
+    else:  # Regular
+        steps.append(f"Regular fit: we keep {base}.")
+        if position >= 1 - EDGE_ZONE and larger:
+            alternative, alternative_reason = larger, "choose it if you prefer a bit more room."
+        elif position <= EDGE_ZONE and smaller:
+            alternative, alternative_reason = smaller, (
+                "choose it if you prefer a closer fit; it will be snug."
+            )
+
+    if primary.status == "within" and (position <= EDGE_ZONE or position >= 1 - EDGE_ZONE):
+        borderline.append(f"Your {primary_label} is near the edge of size {base}'s range.")
+
+    # ---- Step 4: optional measurements refine and warn ----
+    for name in optional:
+        if name not in measurements:
+            continue
+        value = measurements[name]
+        label = MEASUREMENT_LABELS[name].lower()
+        bounds = chart[recommended][name]
+
+        if name in LENGTH_MEASUREMENTS:
+            if value < bounds[0]:
+                result.warnings.append(
+                    f"Your {label} is {format_length(bounds[0] - value, unit)} shorter than "
+                    f"size {recommended}'s length, so the legs may be long. Hemming may help."
+                )
+                borderline.append(f"Size {recommended}'s length may not suit your {label}.")
+            elif value > bounds[1]:
+                result.warnings.append(
+                    f"Your {label} is {format_length(value - bounds[1], unit)} longer than "
+                    f"size {recommended}'s length, so the legs may be short."
+                )
+                borderline.append(f"Size {recommended}'s length may not suit your {label}.")
+            else:
+                steps.append(f"Your {label} fits size {recommended}'s length.")
+            continue
+
+        match = match_measurement(chart, name, value, fit)
+        if match.size is None:
+            direction = "smaller" if match.status == "below_chart" else "larger"
+            feel = "loose" if direction == "smaller" else "tight"
+            result.warnings.append(
+                f"Your {label} is {direction} than every size on this chart, so "
+                f"{recommended} may feel {feel} at the {label}."
+            )
+            borderline.append(f"Your {label} is outside this chart.")
+            continue
+
+        match_index, recommended_index = order.index(match.size), order.index(recommended)
+        if match_index > recommended_index:
+            result.warnings.append(
+                f"Your {label} matches size {match.size}, which is larger than "
+                f"{recommended}. {recommended} may feel tight at the {label}."
+            )
+            borderline.append(f"Your {label} points to a larger size ({match.size}).")
+            if alternative is None or order.index(alternative) < match_index:
+                alternative, alternative_reason = match.size, (
+                    f"choose it if {recommended} feels tight at the {label}."
+                )
+        elif match_index < recommended_index:
+            steps.append(f"Your {label} matches {match.size}, so {recommended} will be a "
+                         f"little roomier at the {label}.")
+        else:
+            steps.append(f"Your {label} also matches size {recommended}.")
+
+    # ---- Step 5: fit indicator ----
+    result.status = "recommended"
+    result.size = recommended
+    result.alternative = alternative
+    result.alternative_reason = alternative_reason
+    if borderline:
+        result.fit_indicator = "Borderline"
+        result.fit_indicator_reason = " ".join(dict.fromkeys(borderline))
+    elif result.missing_optional:
+        missing = ", ".join(MEASUREMENT_LABELS[m].lower() for m in result.missing_optional)
+        result.fit_indicator = "Good match"
+        result.fit_indicator_reason = (
+            f"Your {primary_label} sits comfortably in the range. "
+            f"Adding your {missing} would let us confirm the fit."
+        )
+    else:
+        result.fit_indicator = "Strong match"
+        result.fit_indicator_reason = "All your measurements are consistent with this size."
+
+    # Side-by-side comparison against the recommended size.
+    for name, value in measurements.items():
+        bounds = chart[recommended][name]
+        result.comparisons.append(
+            ComparisonRow(name, value, bounds, _compare(value, bounds, name, unit))
+        )
+
+    steps.append("Height, weight, age and body type were not used to pick the size; "
+                 "only measurements on this product's chart were.")
+    return result
 
 
 # =============================================================================
@@ -378,7 +1018,7 @@ def get_size_chart(product: str, category: str) -> Optional[dict]:
 # 9. AI SYSTEM PROMPT
 # 10. AI EXPLANATION PROCESSING
 # =============================================================================
-# Added in Phase 3. The app must keep working when Groq is unavailable.
+# Added in Phase 3. The app already works fully without Groq.
 
 
 # =============================================================================
@@ -389,21 +1029,12 @@ CUSTOM_CSS = """
     .block-container { max-width: 860px; padding-top: 2.5rem; }
     .hero h1 { font-size: 2.1rem; margin-bottom: 0.25rem; }
     .hero p  { font-size: 1.05rem; opacity: 0.8; margin-top: 0; }
-    .product-card {
-        border: 1px solid rgba(128, 128, 128, 0.25);
-        border-radius: 10px;
-        padding: 0.9rem 1rem;
-        margin-bottom: 0.75rem;
-    }
-    .product-card h4 { margin: 0 0 0.35rem 0; font-size: 1.05rem; }
-    .product-card p  { margin: 0.1rem 0; font-size: 0.92rem; }
 </style>
 """
 
-
-def format_measurements(names: list[str]) -> str:
-    """Turn ['chest', 'waist'] into 'Chest, Waist'."""
-    return ", ".join(MEASUREMENT_LABELS[name] for name in names) or "None"
+FIT_INDICATOR_ICONS = {
+    "Strong match": "🟢", "Good match": "🟡", "Borderline": "🟠", "Outside chart": "🔴",
+}
 
 
 def render_header() -> None:
@@ -417,52 +1048,182 @@ def render_header() -> None:
         """,
         unsafe_allow_html=True,
     )
-
-
-def render_instructions() -> None:
-    st.subheader("How it works")
-    st.markdown(
-        """
-1. Pick the product you want to buy.
-2. Enter your height, weight and body measurements, in cm/kg or inches/pounds.
-3. Choose how you like clothes to fit: slim, regular or loose.
-4. Get a recommended size with a plain-language explanation.
-        """
-    )
-    st.caption(
-        "Tip: a soft tape measure gives the best results. Measure over light "
-        "clothing, keep the tape level and snug, and don't pull it tight."
-    )
-
-
-def render_products() -> None:
-    st.subheader("Supported products")
     if IS_SAMPLE_DATA:
         st.info(
-            "The size charts below are sample data for demonstration. "
-            "Each store should replace them with its real brand measurements.",
+            "Demo mode: the size charts are sample data, not a real brand's charts.",
             icon="ℹ️",
         )
 
-    columns = st.columns(2)
-    for index, (product, config) in enumerate(PRODUCTS.items()):
-        with columns[index % 2]:
-            st.markdown(
-                f"""
-                <div class="product-card">
-                    <h4>{product}</h4>
-                    <p><strong>Needed:</strong> {format_measurements(config["required"])}</p>
-                    <p><strong>Improves accuracy:</strong> {format_measurements(config["optional"])}</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
+
+def render_instructions() -> None:
+    with st.expander("How it works", expanded=False):
+        st.markdown(
+            """
+1. Pick the product and the size chart (Men or Women).
+2. Choose your units: centimeters or inches, kilograms or pounds.
+3. Enter your details and body measurements.
+4. Choose how you like clothes to fit: slim, regular or loose.
+5. Get a recommended size, how your measurements compare, and an alternative if you're between sizes.
+            """
+        )
+        st.caption(
+            "Tip: use a soft tape measure over light clothing. Keep the tape level "
+            "and snug, but don't pull it tight."
+        )
+
+
+def render_customer_form() -> None:
+    """Collect and validate the customer's details, then run the engine."""
+    st.subheader("Find your size")
+
+    # These sit outside the form so the measurement fields update instantly.
+    col_product, col_chart = st.columns(2)
+    product = col_product.selectbox("Product", list(PRODUCTS), key="product")
+    chart_category = col_chart.radio(
+        "Size chart", list(PRODUCTS[product]["charts"]), horizontal=True, key="chart_category",
+    )
+    col_length, col_weight = st.columns(2)
+    length_unit = col_length.radio(
+        "Length unit", LENGTH_UNITS, format_func=UNIT_NAMES.get, horizontal=True, key="length_unit",
+    )
+    weight_unit = col_weight.radio(
+        "Weight unit", WEIGHT_UNITS, format_func=UNIT_NAMES.get, horizontal=True, key="weight_unit",
+    )
+
+    required = PRODUCTS[product]["required"]
+    optional = PRODUCTS[product]["optional"]
+
+    with st.form("customer_form"):
+        st.markdown("**About you**")
+        col_a, col_b = st.columns(2)
+        age = col_a.number_input("Age", value=None, step=1, key="age")
+        body_type = col_b.selectbox(
+            "Body type", BODY_TYPES, index=None, placeholder="Choose one", key="body_type",
+        )
+        col_c, col_d = st.columns(2)
+        height = col_c.number_input(
+            f"Height ({length_unit})", value=None, step=0.5, key="height",
+            help="In inches? 5 ft 9 in = 69 in." if length_unit == "in" else None,
+        )
+        weight = col_d.number_input(f"Weight ({weight_unit})", value=None, step=0.5, key="weight")
+        fit_preference = st.radio(
+            "Fit preference", FIT_PREFERENCES, index=1, horizontal=True, key="fit_preference",
+            help="Slim = close to the body. Regular = standard ease. Loose = relaxed and roomy.",
+        )
+
+        st.markdown(f"**Body measurements ({length_unit})**")
+        st.caption(
+            f"{product} are sized mainly by "
+            f"{', '.join(MEASUREMENT_LABELS[m].lower() for m in required)}. "
+            "Optional measurements help us spot a size that could feel tight or "
+            "long in one area, which makes the recommendation more reliable."
+        )
+        measurement_values: dict[str, Optional[float]] = {}
+        columns = st.columns(2)
+        for index, name in enumerate(required + optional):
+            tag = "required" if name in required else "optional"
+            measurement_values[name] = columns[index % 2].number_input(
+                f"{MEASUREMENT_LABELS[name]} ({tag})", value=None, step=0.5,
+                help=MEASUREMENT_HELP[name], key=f"measure_{name}",
             )
 
+        submitted = st.form_submit_button("Get my size", type="primary", width="stretch")
+
+    if submitted:
+        raw = {
+            "product": product,
+            "chart_category": chart_category,
+            "age": age,
+            "body_type": body_type,
+            "fit_preference": fit_preference,
+            "length_unit": length_unit,
+            "weight_unit": weight_unit,
+            "height": height,
+            "weight": weight,
+            "measurements": measurement_values,
+        }
+        profile, errors = validate_customer_input(raw)
+        if errors:
+            st.session_state.pop("result", None)
+            st.error("Please fix the following:\n\n" + "\n".join(f"- {e}" for e in errors))
+            return
+        try:
+            st.session_state["result"] = recommend_size(profile)
+        except Exception:
+            st.session_state.pop("result", None)
+            st.error("Sorry, something went wrong while calculating your size. Please try again.")
+            return
+
+    result: Optional[Recommendation] = st.session_state.get("result")
+    # Hide an old result if the customer has switched product or chart since.
+    if result and (result.product, result.chart_category) == (product, chart_category):
+        render_result(result)
+
+
+def render_result(result: Recommendation) -> None:
+    unit = result.length_unit
+
+    if result.status == "error":
+        st.error(result.message)
+        return
+
+    if result.status == "no_fit":
+        with st.container(border=True):
+            st.markdown("### 🔴 No size on this chart fits")
+            st.write(result.message)
+        return
+
+    with st.container(border=True):
+        col_size, col_fit, col_indicator = st.columns(3)
+        col_size.metric("Recommended size", result.size)
+        col_fit.metric("Fit preference", result.fit_preference)
+        col_indicator.metric(
+            "Fit indicator",
+            f"{FIT_INDICATOR_ICONS.get(result.fit_indicator, '')} {result.fit_indicator}",
+        )
+        st.caption(result.fit_indicator_reason)
+
+        if result.alternative:
+            st.info(f"**Alternative: {result.alternative}** — {result.alternative_reason}")
+
+        st.markdown(f"**Your measurements vs. size {result.size}**")
+        rows = [
+            {
+                "Measurement": MEASUREMENT_LABELS[row.measurement],
+                "You": format_length(row.value_cm, unit),
+                f"Size {result.size}": format_range(row.size_range, unit),
+                "Result": row.verdict,
+            }
+            for row in result.comparisons
+        ]
+        st.dataframe(rows, hide_index=True, width="stretch")
+
+        for warning in result.warnings:
+            st.warning(warning, icon="⚠️")
+        if result.missing_optional:
+            missing = ", ".join(MEASUREMENT_LABELS[m].lower() for m in result.missing_optional)
+            st.caption(f"For a more accurate result, add your {missing}.")
+
+        with st.expander("How this size was chosen"):
+            for step in result.decision_steps:
+                st.markdown(f"- {step}")
+
+        st.caption(
+            "This is an estimate based on the product's size chart, not a guarantee of fit."
+        )
+
+    with st.expander("What does the fit indicator mean?"):
+        st.caption("It's a rule-based category, not a probability.")
+        for name, rule in FIT_INDICATOR_RULES.items():
+            st.markdown(f"- {FIT_INDICATOR_ICONS[name]} **{name}:** {rule}")
+
+
+def render_size_charts() -> None:
     with st.expander("View the size charts (body measurements in cm)"):
         product = st.selectbox("Product", list(PRODUCTS), key="chart_product")
         category = st.radio(
             "Size chart", list(PRODUCTS[product]["charts"]),
-            horizontal=True, key="chart_category",
+            horizontal=True, key="chart_view_category",
         )
         chart = get_size_chart(product, category) or {}
         rows = [
@@ -480,16 +1241,15 @@ def render_status(settings: GroqSettings, config_warnings: list[str]) -> None:
         st.markdown("### App status")
         st.success("Size engine: ready", icon="✅")
         if settings.has_api_key:
-            st.success("AI explanations: key found", icon="✅")
+            st.success("AI explanations: key found (switched on in Phase 3)", icon="✅")
         else:
             st.warning(
-                "AI explanations: not set up. Size recommendations will "
-                "still work without them.",
+                "AI explanations: not set up. Size recommendations still work without them.",
                 icon="⚠️",
             )
         for message in config_warnings:
             st.warning(message, icon="⚠️")
-        st.caption("Build: Phase 1 of 6")
+        st.caption(f"Build: {BUILD_LABEL}")
 
 
 # =============================================================================
@@ -511,14 +1271,9 @@ def main() -> None:
     render_header()
     render_status(settings, config_warnings)
     render_instructions()
+    render_customer_form()
     st.divider()
-    render_products()
-    st.divider()
-    st.info("The measurement form arrives in the next build phases.", icon="🧵")
-    st.caption(
-        "Recommendations are estimates based on the product's size chart, "
-        "not a guarantee of fit."
-    )
+    render_size_charts()
 
 
 if __name__ == "__main__":
