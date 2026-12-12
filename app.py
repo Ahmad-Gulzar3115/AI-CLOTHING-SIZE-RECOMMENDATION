@@ -9,7 +9,7 @@ Architecture (one rule that never changes):
     Python recommendation engine = the DECISION MAKER (picks the size)
     Groq LLM                      = the EXPLANATION WRITER (explains it)
 
-Build status: PHASE 4 (complete interface)
+Build status: PHASE 5 (security review and full test pass)
     Phase 1 (done): configuration, secure secrets loading, size charts,
                     size-chart integrity checks, welcome screen
     Phase 2 (done): input validation, unit conversion, deterministic size
@@ -19,8 +19,11 @@ Build status: PHASE 4 (complete interface)
     Phase 4 (done): polished results card, visual measurement comparison,
                     start-over, privacy note, model auto-selection, owner
                     diagnostics, safer display of AI text
+    Phase 5 (done): owner-only diagnostics, no tracebacks for customers,
+                    per-session AI call limit, server-side error logging,
+                    height in feet & inches, size charts in cm or inches
     Coming next:
-        - Phase 5: security review and full test pass
+        - Phase 6: GitHub and deployment checklist
 """
 
 # =============================================================================
@@ -31,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -51,15 +55,23 @@ from pydantic import (
 # =============================================================================
 # 2. APPLICATION CONFIGURATION
 # =============================================================================
+# Server-side log for the store owner (Streamlit Cloud: "Manage app" -> logs).
+# Never log API keys or customer details here.
+logger = logging.getLogger("size_assistant")
 APP_NAME = "AI Size Recommendation Assistant"
 APP_ICON = "📏"
-BUILD_LABEL = "Phase 4 of 6"
+BUILD_LABEL = "Phase 5 of 6"
 
 # Units a customer may choose. All size charts are stored in centimeters,
 # and every customer measurement is converted to cm before matching.
-LENGTH_UNITS = ("cm", "in")
+LENGTH_UNITS = ("cm", "in")          # body measurements
+HEIGHT_UNITS = ("cm", "in", "ft_in")  # height can also be feet + inches
 WEIGHT_UNITS = ("kg", "lb")
-UNIT_NAMES = {"cm": "Centimeters", "in": "Inches", "kg": "Kilograms", "lb": "Pounds"}
+UNIT_NAMES = {
+    "cm": "Centimeters", "in": "Inches", "ft_in": "Feet & inches",
+    "kg": "Kilograms", "lb": "Pounds",
+}
+INCHES_PER_FOOT = 12
 CHART_UNIT = "cm"
 
 CM_PER_INCH = 2.54
@@ -120,6 +132,12 @@ DEFAULT_GROQ_TEMPERATURE = 0.2
 DEFAULT_GROQ_MAX_TOKENS = 400
 DEFAULT_GROQ_TIMEOUT = 30.0
 
+# Cost and abuse limits for the AI. After the limit, customers still get the
+# size and the standard explanation; only the AI-written text stops.
+MAX_AI_CALLS_PER_SESSION = 20
+MAX_CACHED_EXPLANATIONS = 50
+MAX_PAYLOAD_CHARS = 4000
+
 # Placeholder text from the secrets template. If the key still equals one of
 # these, we treat the key as "not configured" rather than sending it to Groq.
 PLACEHOLDER_KEYS = {"", "your_groq_api_key", "paste_your_key_here"}
@@ -140,6 +158,9 @@ class GroqSettings(BaseModel):
     temperature: float = Field(default=DEFAULT_GROQ_TEMPERATURE, ge=0.0, le=1.0)
     max_tokens: int = Field(default=DEFAULT_GROQ_MAX_TOKENS, ge=50, le=1000)
     timeout: float = Field(default=DEFAULT_GROQ_TIMEOUT, ge=5.0, le=60.0)
+    # Owner-only details (model names, exact error types) are hidden from
+    # customers unless SHOW_DIAGNOSTICS = "true" is set in the secrets.
+    show_diagnostics: bool = False
 
     @field_validator("model", mode="before")
     @classmethod
@@ -208,6 +229,9 @@ def load_groq_settings() -> tuple[GroqSettings, list[str]]:
                 "default value is being used."
             )
 
+    show = (_read_secret("SHOW_DIAGNOSTICS") or "").lower()
+    settings_kwargs["show_diagnostics"] = show in ("true", "1", "yes", "on")
+
     return GroqSettings(**settings_kwargs), warnings
 
 
@@ -231,7 +255,10 @@ class CustomerProfile(BaseModel):
     fit_preference: Optional[str] = None
     length_unit: str = "cm"
     weight_unit: str = "kg"
-    height: Optional[float] = None
+    height_unit: Optional[str] = None      # defaults to length_unit
+    height: Optional[float] = None         # used for "cm" and "in"
+    height_feet: Optional[float] = None    # used for "ft_in"
+    height_inches: Optional[float] = None  # used for "ft_in" (0 to under 12)
     weight: Optional[float] = None
     measurements: dict[str, Optional[float]] = Field(default_factory=dict)
 
@@ -271,13 +298,8 @@ class CustomerProfile(BaseModel):
         if self.fit_preference not in FIT_PREFERENCES:
             problems.append("Please choose a fit preference: Slim, Regular or Loose.")
 
-        # Height and weight
-        if length_ok:
-            problems += _check_number(
-                "Height", self.height, to_cm(self.height, self.length_unit)
-                if _is_positive_number(self.height) else None,
-                HEIGHT_RANGE_CM, self.length_unit, required=True,
-            )
+        # Height (cm, inches, or feet + inches) and weight
+        problems += self._check_height()
         if weight_ok:
             problems += _check_number(
                 "Weight", self.weight, to_kg(self.weight, self.weight_unit)
@@ -311,10 +333,47 @@ class CustomerProfile(BaseModel):
             raise ValueError("\n".join(problems))
         return self
 
+    @property
+    def effective_height_unit(self) -> str:
+        return self.height_unit or self.length_unit
+
+    def _check_height(self) -> list[str]:
+        unit = self.effective_height_unit
+        if unit not in HEIGHT_UNITS:
+            return ["Height unit must be centimeters, inches, or feet & inches."]
+        if unit in LENGTH_UNITS:
+            converted = to_cm(self.height, unit) if _is_positive_number(self.height) else None
+            return _check_number("Height", self.height, converted, HEIGHT_RANGE_CM,
+                                 unit, required=True)
+
+        # Feet + inches
+        feet, inches = self.height_feet, self.height_inches
+        if feet is None:
+            return ["Please enter your height in feet (and inches)."]
+        inches = 0.0 if inches is None else inches
+        if not (math.isfinite(feet) and math.isfinite(inches)):
+            return ["Height must be a normal number."]
+        if feet <= 0:
+            return ["Height in feet must be greater than zero."]
+        if feet != int(feet):
+            return ["Please enter whole feet, and put the rest in the inches box."]
+        if not 0 <= inches < INCHES_PER_FOOT:
+            return ["Inches must be from 0 up to (but not including) 12."]
+        total_cm = feet_inches_to_cm(feet, inches)
+        low, high = HEIGHT_RANGE_CM
+        if not low <= total_cm <= high:
+            return [
+                f"Height of {format_feet_inches(total_cm)} looks unusual. Please check it "
+                f"(expected roughly {format_feet_inches(low)} to {format_feet_inches(high)})."
+            ]
+        return []
+
     # ---- Converted values used by the engine ----
     @property
     def height_cm(self) -> float:
-        return to_cm(self.height, self.length_unit)
+        if self.effective_height_unit == "ft_in":
+            return feet_inches_to_cm(self.height_feet, self.height_inches or 0.0)
+        return to_cm(self.height, self.effective_height_unit)
 
     @property
     def weight_kg(self) -> float:
@@ -366,6 +425,8 @@ FIELD_LABELS = {
     "product": "Product", "chart_category": "Size chart",
     "body_type": "Body type", "fit_preference": "Fit preference",
     "length_unit": "Length unit", "weight_unit": "Weight unit",
+    "height_unit": "Height unit", "height_feet": "Height (feet)",
+    "height_inches": "Height (inches)",
 }
 
 
@@ -629,6 +690,18 @@ def from_kg(value_kg: float, unit: str) -> float:
     if unit == "lb":
         return value_kg / KG_PER_POUND
     raise ValueError(f"Unsupported weight unit: {unit}")
+
+
+def feet_inches_to_cm(feet: float, inches: float) -> float:
+    """5 ft 9 in -> 175.26 cm."""
+    return (float(feet) * INCHES_PER_FOOT + float(inches)) * CM_PER_INCH
+
+
+def format_feet_inches(value_cm: float) -> str:
+    """175.26 cm -> '5 ft 9 in'."""
+    total_inches = round(value_cm / CM_PER_INCH)
+    feet, inches = divmod(total_inches, INCHES_PER_FOOT)
+    return f"{feet} ft {inches} in"
 
 
 def format_length(value_cm: float, unit: str) -> str:
@@ -1058,6 +1131,7 @@ GROQ_STATUS_MESSAGES = {
     "connection_error": "AI explanations: can't reach the AI service",
     "server_error": "AI explanations: the AI service had a problem",
     "invalid_response": "AI explanations: the AI reply was unusable",
+    "session_limit": "AI explanations: limit for this visit reached",
     "unexpected_error": "AI explanations: unexpected problem",
 }
 
@@ -1065,6 +1139,8 @@ CUSTOMER_NOTICES = {
     "rate_limited": "The AI assistant is busy right now, so here's our standard "
                     "explanation. Try again in a minute for an AI explanation.",
     "timeout": "The AI assistant took too long to respond, so here's our standard explanation.",
+    "session_limit": "You've reached the limit of AI explanations for this visit, so "
+                     "here's our standard explanation. Your size recommendation is not affected.",
 }
 DEFAULT_CUSTOMER_NOTICE = (
     "The AI explanation isn't available right now, so here's our standard explanation. "
@@ -1100,6 +1176,14 @@ def create_groq_client(settings: GroqSettings, http_client=None):
 
 def classify_groq_error(error: Exception) -> str:
     """Map any Groq/network error to a safe status code (never the raw error)."""
+    status = _classify_groq_error(error)
+    # Log only the error TYPE and our status code: no message text, which
+    # could in theory echo request details.
+    logger.warning("Groq call failed: %s -> %s", type(error).__name__, status)
+    return status
+
+
+def _classify_groq_error(error: Exception) -> str:
     try:
         import groq
     except ImportError:
@@ -1332,6 +1416,9 @@ def request_ai_explanation(client, settings: GroqSettings, result: Recommendatio
     """Call Groq once and return a validated explanation (or a safe fallback)."""
     standard = build_standard_explanation(result)
     payload = json.dumps(build_ai_payload(result), ensure_ascii=False)
+    if len(payload) > MAX_PAYLOAD_CHARS:  # Should never happen; refuse rather than send.
+        logger.warning("AI payload too large (%d chars); using standard text.", len(payload))
+        return Explanation(standard, "standard", "bad_request", DEFAULT_CUSTOMER_NOTICE)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
@@ -1361,6 +1448,7 @@ def request_ai_explanation(client, settings: GroqSettings, result: Recommendatio
 
     safe_text = validate_ai_explanation(text, result)
     if safe_text is None:
+        logger.warning("AI reply rejected by validation; standard explanation used.")
         return Explanation(standard, "standard", "invalid_response", DEFAULT_CUSTOMER_NOTICE)
     return Explanation(safe_text, "ai", "ok")
 
@@ -1384,6 +1472,13 @@ def get_explanation(
     if cache_key in cache:
         return cache[cache_key]
 
+    # Per-session limit, so repeated submissions can't run up API costs.
+    calls_made = st.session_state.get("ai_calls", 0)
+    if calls_made >= MAX_AI_CALLS_PER_SESSION:
+        st.session_state["groq_status"] = "session_limit"
+        return Explanation(standard, "standard", "session_limit",
+                           CUSTOMER_NOTICES["session_limit"])
+
     try:
         client = create_groq_client(settings, http_client=http_client)
     except Exception:
@@ -1404,10 +1499,13 @@ def get_explanation(
                            CUSTOMER_NOTICES.get(model_check.status, DEFAULT_CUSTOMER_NOTICE))
 
     active_settings = settings.model_copy(update={"model": model_check.model})
+    st.session_state["ai_calls"] = calls_made + 1
     explanation = request_ai_explanation(client, active_settings, result)
     st.session_state["groq_status"] = explanation.status
     # Cache good answers, and permanent failures; retry temporary ones later.
     if explanation.status in ("ok", "invalid_response", "bad_request"):
+        if len(cache) >= MAX_CACHED_EXPLANATIONS:
+            cache.pop(next(iter(cache)))  # Drop the oldest entry.
         cache[cache_key] = explanation
     return explanation
 
@@ -1473,7 +1571,8 @@ FIT_INDICATOR_COLORS = {
 }
 
 # Session keys for the form inputs, so "Start over" can clear them.
-FORM_KEYS = ("age", "body_type", "height", "weight", "fit_preference") + tuple(
+FORM_KEYS = ("age", "body_type", "height", "height_feet", "height_inches",
+             "weight", "fit_preference") + tuple(
     f"measure_{name}" for name in MEASUREMENT_LABELS
 )
 
@@ -1534,12 +1633,15 @@ def render_customer_form(settings: GroqSettings) -> None:
     chart_category = col_chart.radio(
         "Size chart", list(PRODUCTS[product]["charts"]), horizontal=True, key="chart_category",
     )
-    col_length, col_weight = st.columns(2)
+    col_length, col_height, col_weight = st.columns(3)
     length_unit = col_length.radio(
-        "Length unit", LENGTH_UNITS, format_func=UNIT_NAMES.get, horizontal=True, key="length_unit",
+        "Body measurements in", LENGTH_UNITS, format_func=UNIT_NAMES.get, key="length_unit",
+    )
+    height_unit = col_height.radio(
+        "Height in", HEIGHT_UNITS, format_func=UNIT_NAMES.get, key="height_unit",
     )
     weight_unit = col_weight.radio(
-        "Weight unit", WEIGHT_UNITS, format_func=UNIT_NAMES.get, horizontal=True, key="weight_unit",
+        "Weight in", WEIGHT_UNITS, format_func=UNIT_NAMES.get, key="weight_unit",
     )
 
     required = PRODUCTS[product]["required"]
@@ -1553,11 +1655,23 @@ def render_customer_form(settings: GroqSettings) -> None:
             "Body type", BODY_TYPES, index=None, placeholder="Choose one", key="body_type",
         )
         col_c, col_d = st.columns(2)
-        height = col_c.number_input(
-            f"Height ({length_unit})", value=None, step=0.5, key="height",
-            placeholder="e.g. 175" if length_unit == "cm" else "e.g. 69",
-            help="In inches? 5 ft 9 in = 69 in." if length_unit == "in" else None,
-        )
+        height = height_feet = height_inches = None
+        if height_unit == "ft_in":
+            col_feet, col_inches = col_c.columns(2)
+            height_feet = col_feet.number_input(
+                "Height (ft)", value=None, step=1, min_value=0, key="height_feet",
+                placeholder="e.g. 5",
+            )
+            height_inches = col_inches.number_input(
+                "(in)", value=None, step=0.5, key="height_inches", placeholder="e.g. 9",
+                help="Inches on top of the feet, from 0 to 11.5.",
+            )
+        else:
+            height = col_c.number_input(
+                f"Height ({height_unit})", value=None, step=0.5, key="height",
+                placeholder="e.g. 175" if height_unit == "cm" else "e.g. 69",
+                help="5 ft 9 in = 69 in." if height_unit == "in" else None,
+            )
         weight = col_d.number_input(
             f"Weight ({weight_unit})", value=None, step=0.5, key="weight",
             placeholder="e.g. 72" if weight_unit == "kg" else "e.g. 160",
@@ -1594,7 +1708,10 @@ def render_customer_form(settings: GroqSettings) -> None:
             "fit_preference": fit_preference,
             "length_unit": length_unit,
             "weight_unit": weight_unit,
+            "height_unit": height_unit,
             "height": height,
+            "height_feet": height_feet,
+            "height_inches": height_inches,
             "weight": weight,
             "measurements": measurement_values,
         }
@@ -1748,51 +1865,66 @@ def render_privacy_note() -> None:
         )
 
 
+def chart_table_rows(product: str, category: str, unit: str) -> list[dict]:
+    """A product's chart as table rows, in centimeters or inches."""
+    chart = get_size_chart(product, category) or {}
+    return [
+        {"Size": size, **{
+            f"{MEASUREMENT_LABELS[m]} ({unit})": format_range(bounds, unit).removesuffix(f" {unit}")
+            for m, bounds in ranges.items()
+        }}
+        for size, ranges in chart.items()
+    ]
+
+
 def render_size_charts() -> None:
-    with st.expander("View the size charts (body measurements in cm)"):
-        product = st.selectbox("Product", list(PRODUCTS), key="chart_product")
-        category = st.radio(
+    with st.expander("View the size charts"):
+        col_product, col_category, col_unit = st.columns(3)
+        product = col_product.selectbox("Product", list(PRODUCTS), key="chart_product")
+        category = col_category.radio(
             "Size chart", list(PRODUCTS[product]["charts"]),
             horizontal=True, key="chart_view_category",
         )
-        chart = get_size_chart(product, category) or {}
-        rows = [
-            {"Size": size, **{
-                MEASUREMENT_LABELS[m]: f"{low}–{high}" for m, (low, high) in ranges.items()
-            }}
-            for size, ranges in chart.items()
-        ]
-        st.dataframe(rows, hide_index=True, width="stretch")
+        # Default to whatever unit the customer chose in the form.
+        preferred = st.session_state.get("length_unit", "cm")
+        unit = col_unit.radio(
+            "Show in", LENGTH_UNITS, index=LENGTH_UNITS.index(preferred),
+            format_func=UNIT_NAMES.get, horizontal=True,
+            # Keyed by the form's unit, so changing that unit resets this one.
+            key=f"chart_view_unit_{preferred}",
+        )
+        st.dataframe(chart_table_rows(product, category, unit), hide_index=True, width="stretch")
+        st.caption("Body measurements each size is designed for. "
+                   "Inch values are converted from centimeters and rounded to 0.1 in.")
 
 
 def render_status(settings: GroqSettings, config_warnings: list[str]) -> None:
-    """Show whether AI explanations are available. Never shows the key."""
+    """Customers see a simple status. Store owners can switch on details
+    (model names, exact error types) with SHOW_DIAGNOSTICS = "true".
+    The API key is never shown either way."""
+    status = st.session_state.get("groq_status")
+    model_check: Optional[ModelCheck] = st.session_state.get("groq_model_check")
+    ai_working = settings.has_api_key and status in (None, "ok")
+
     with st.sidebar:
         st.markdown("### App status")
         st.success("Size engine: ready", icon="✅")
-
-        status = st.session_state.get("groq_status")
-        model_check: Optional[ModelCheck] = st.session_state.get("groq_model_check")
-        if not settings.has_api_key:
-            st.warning(
-                "AI explanations: not set up. Size recommendations still work without them.",
-                icon="⚠️",
-            )
-        elif status in (None, "ok"):
-            label = GROQ_STATUS_MESSAGES["ok"] if status else "AI explanations: key found"
-            st.success(label, icon="✅")
+        if ai_working:
+            st.success("AI explanations: available", icon="✅")
         else:
-            st.warning(
-                GROQ_STATUS_MESSAGES.get(status, GROQ_STATUS_MESSAGES["unexpected_error"])
-                + ". Size recommendations still work.",
-                icon="⚠️",
-            )
+            st.info("AI explanations: standard mode. Size recommendations work as normal.",
+                    icon="ℹ️")
 
-        if settings.has_api_key:
-            with st.expander("AI diagnostics (for the store owner)"):
+        if settings.show_diagnostics:
+            with st.expander("Owner diagnostics", expanded=not ai_working):
+                st.caption("Visible because SHOW_DIAGNOSTICS is on. Turn it off for customers.")
+                if not settings.has_api_key:
+                    st.caption("GROQ_API_KEY is missing or still the placeholder.")
+                elif status:
+                    st.caption(GROQ_STATUS_MESSAGES.get(status, status))
                 st.caption(f"Configured model: `{settings.model}`")
                 if model_check is None:
-                    st.caption("Checked when the first size is recommended.")
+                    st.caption("Model check runs when the first size is recommended.")
                 else:
                     if model_check.model:
                         st.caption(f"Model in use: `{model_check.model}`")
@@ -1801,8 +1933,10 @@ def render_status(settings: GroqSettings, config_warnings: list[str]) -> None:
                     if model_check.available:
                         st.caption("Models available to this key:")
                         st.code("\n".join(model_check.available[:15]), language=None)
-        for message in config_warnings:
-            st.warning(message, icon="⚠️")
+                st.caption(f"AI calls this session: {st.session_state.get('ai_calls', 0)}"
+                           f" of {MAX_AI_CALLS_PER_SESSION}")
+                for message in config_warnings:
+                    st.caption(f"⚠️ {message}")
         st.caption(f"Build: {BUILD_LABEL}")
 
 
@@ -1811,7 +1945,17 @@ def render_status(settings: GroqSettings, config_warnings: list[str]) -> None:
 # =============================================================================
 def main() -> None:
     st.set_page_config(page_title=APP_NAME, page_icon=APP_ICON, layout="centered")
+    try:
+        run_app()
+    except Exception:
+        # Streamlit's own stop/rerun signals are not Exceptions, so they pass
+        # through untouched. Anything else is logged for the owner and shown
+        # to the customer as a friendly message, never as a traceback.
+        logger.exception("Unexpected application error")
+        st.error("Sorry, something went wrong. Please refresh the page and try again.")
 
+
+def run_app() -> None:
     # Refuse to run on broken size-chart data: a wrong chart means wrong sizes.
     chart_problems = validate_size_charts(PRODUCTS)
     if chart_problems:
@@ -1834,3 +1978,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
